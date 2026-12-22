@@ -1,0 +1,67 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function login() { return request.auth != null && request.auth.token.email_verified == true; }
+    function email() { return request.auth.token.email.lower(); }
+    function petugas() { return login() && exists(/databases/$(database)/documents/petugas/$(email())); }
+    function admin() { return petugas() && get(/databases/$(database)/documents/petugas/$(email())).data.peran == 'admin'; }
+
+    // Daftar petugas: tiap orang membaca datanya sendiri, admin mengelola semuanya
+    match /petugas/{id} {
+      allow get: if login() && (id == email() || admin());
+      allow list: if admin();
+      // admin tidak bisa mengubah atau menghapus akunnya sendiri
+      allow create, update: if admin() && id != email() && id == id.lower()
+        && request.resource.data.keys().hasOnly(['peran','nama'])
+        && request.resource.data.peran in ['admin','kasir'];
+      allow delete: if admin() && id != email();
+    }
+
+    // Komoditi: dikelola admin, tidak dihapus (cukup dinonaktifkan)
+    match /komoditi/{id} {
+      allow read: if petugas();
+      allow create, update: if admin() && id.matches('^[a-z0-9]{1,30}$')
+        && request.resource.data.keys().hasOnly(['nama','satuan','batas','periode','aktif'])
+        && request.resource.data.nama is string && request.resource.data.nama.size() <= 60
+        && request.resource.data.satuan is string && request.resource.data.satuan.size() <= 20
+        && request.resource.data.batas is int
+        && request.resource.data.batas >= 1 && request.resource.data.batas <= 10
+        && request.resource.data.periode in ['sekali','harian','mingguan','bulanan']
+        && request.resource.data.aktif is bool;
+    }
+
+    function hariIni() { return (request.time.toMillis() + 25200000) / 86400000; }
+    function kunci(p) {
+      let d = request.time + duration.value(7, 'h');
+      return p == 'harian' ? 'h' + string(hariIni())
+        : p == 'mingguan' ? 'm' + string((hariIni() + 3) / 7)
+        : p == 'bulanan' ? 'b' + string(d.year() * 12 + d.month()) : 's';
+    }
+    function jatahSah(id, x) {
+      let k = get(/databases/$(database)/documents/komoditi/$(x.jenis)).data;
+      return k.aktif && x.namaBarang == k.nama && x.ke is int && x.ke >= 1 && x.ke <= k.batas
+        && id == ((k.periode == 'sekali' && x.ke == 1) ? x.jenis + '_' + x.nik
+          : x.jenis + '_' + x.nik + '_' + kunci(k.periode) + '_' + string(x.ke));
+    }
+
+    // Satu dokumen = satu jatah, sehingga batas per NIK tidak bisa dilampaui
+    match /transaksi/{id} {
+      allow read: if petugas();
+      allow create: if petugas()
+        && request.resource.data.keys().hasOnly(['jenis','namaBarang','ke','nik','nama','alamat','waktu','petugas'])
+        && request.resource.data.keys().hasAll(['jenis','namaBarang','ke','nik','nama','alamat','waktu','petugas'])
+        && request.resource.data.jenis is string
+        && request.resource.data.nik is string
+        && request.resource.data.nik.matches('^[0-9]{16}$')
+        && jatahSah(id, request.resource.data)
+        && request.resource.data.nama is string
+        && request.resource.data.nama.size() > 0 && request.resource.data.nama.size() <= 80
+        && request.resource.data.alamat is string && request.resource.data.alamat.size() <= 150
+        && request.resource.data.waktu == request.time
+        && request.resource.data.petugas == email();
+      allow update: if false;
+      allow delete: if admin();
+    }
+  }
+}
